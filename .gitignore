@@ -1,0 +1,9 @@
+node_modules
+dist
+data/*.db*
+.env
+data/
+eval-results/
+public/media/raw/
+public/media/uploads/
+.DS_Store
