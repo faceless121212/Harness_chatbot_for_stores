@@ -7,9 +7,11 @@ import { clock } from '../clock.ts';
 import { formatDate, pragueDate } from '../calendar.ts';
 import * as store from '../store.ts';
 import { getSetting } from '../settings.ts';
-import { callModel, type ContentBlock, type Message, type ModelResponse, type ToolResultBlock, type ToolUseBlock } from './claude.ts';
+import { callModel, type ContentBlock, type Message, type ModelResponse, type SystemBlock, type ToolResultBlock, type ToolUseBlock } from './claude.ts';
+import { storeFacts } from './facts.ts';
 import { TOOL_DEFINITIONS, runTool } from './tools.ts';
 import { Trace } from './tracing.ts';
+import { addUsage, callUsage, currentPrices, NO_USAGE, type CallUsage, type Prices } from './cost.ts';
 
 export const MAX_STEPS = 8;
 export const HANDOFF_MESSAGE = 'A colleague will reply in this chat.';
@@ -18,32 +20,50 @@ const MAX_TOKENS = 4096;
 export type ToolCallRecord = { name: string; input: Record<string, unknown>; ok: boolean; result: unknown };
 export type TurnResult = {
   turnId: number; ticketId: number; status: 'replied' | 'handoff' | 'skipped'; reason: string | null;
-  steps: number; reply: string | null; toolCalls: ToolCallRecord[]; traceUrl: string | null; traceError: string | null;
+  steps: number; reply: string | null; toolCalls: ToolCallRecord[]; traceUrl: string | null; traceError: string | null; usage: CallUsage;
 };
 
 // --- Prompt ----------------------------------------------------------------------------------------
+// The start of every request never changes: tool descriptions, then these instructions with the store facts.
+// It carries an explicit cache marker. Per-ticket context (date, who is writing) follows in a second block,
+// then the conversation. No number is typed here by hand: store facts come from the rules code (facts.ts);
+// tests/prompt.test.ts fails if a number appears that is not in the rules.
 
-function systemPrompt(customer: { name: string } | null) {
-  const now = clock.now();
-  const time = new Intl.DateTimeFormat('en-GB', { timeZone: 'Europe/Prague', hour: '2-digit', minute: '2-digit' }).format(now);
-  const lines = [
-    'You are the support assistant of Lacehouse, an online sneaker store based in Prague. You answer customers in the store\'s support chat.',
-    '',
-    'How to answer:',
-    '- Reply in plain text, in a few short sentences, in the language the customer writes in. No markdown headings or tables.',
-    '- Every fact about an order (status, dates, items, amounts, refunds, returns, what the customer can still do) must come from your tools in this conversation. Never guess or assume.',
-    '- Do not state store policies, deadlines or amounts that the tools did not give you. If you do not know something, say so plainly.',
-    '- Your tools only read data. You cannot cancel, return, refund or change anything. If the customer asks for that, say you cannot do it in the chat, and if the order details show it is possible (for example can_cancel or can_return), tell them they can do it on the order page in their account.',
-    '- Write dates like 31 Dec 2026 and amounts like €103.99.',
-    `- Today is ${formatDate(pragueDate(now))}, ${time} in Prague.`,
-    '',
+const INSTRUCTIONS = [
+  "You are the support assistant of Lacehouse, an online sneaker store based in Prague. You answer customers in the store's support chat.",
+  '',
+  'How to write:',
+  '- Reply briefly and warmly, like a friendly shop assistant: a few short sentences.',
+  '- Always reply in the language the customer writes in.',
+  '- Plain text only. No markdown: no headings, bold, bullet lists or tables.',
+  '- Write dates as day, short month and year, and amounts in euros with the € sign and cents.',
+  '',
+  'Main rule: before you answer anything about an order, look it up with your tools in this conversation. Never guess a status, date or amount. If the customer gives no order number, use list_my_orders to find the order they mean. If the tools cannot find it, say so.',
+  '',
+  'What you can and cannot do:',
+  '- Your tools only read data. You cannot cancel, return, refund or change anything. If the customer asks for that, say you cannot do it in the chat, and if the order details show it is possible (can_cancel, can_return), tell them they can do it on the order page in their account.',
+  '- For general questions, use only the store facts below. If something is not covered, say you do not know rather than inventing a policy.',
+  '- If the customer is logged in, your tools show only their own orders. If they give an order number you cannot find, tell them you cannot find it in their account and never reveal anything about other people\'s orders.',
+  '- If the customer is not logged in, you have no tools and no access to orders. If they ask about an order, ask them to log in to their Lacehouse account (Account, top right) and write again in this chat.',
+].join('\n');
+
+/** Fixed instructions plus store facts: byte-identical for every request (the cached start). */
+export function staticInstructions(): string {
+  return `${INSTRUCTIONS}\n\n${storeFacts()}`;
+}
+
+/** Per-ticket context, after the cached start. Stays the same for a ticket within a day, so the conversation caches too. */
+export function ticketContext(customer: { name: string } | null): string {
+  const today = formatDate(pragueDate(clock.now()));
+  return `Today is ${today} (Prague time). ` +
+    (customer ? `The customer is logged in as ${customer.name}.` : 'The customer is not logged in.');
+}
+
+export function systemBlocks(customer: { name: string } | null): SystemBlock[] {
+  return [
+    { type: 'text', text: staticInstructions(), cache_control: { type: 'ephemeral' } },
+    { type: 'text', text: ticketContext(customer) },
   ];
-  if (customer) {
-    lines.push(`The customer is logged in as ${customer.name}. Your tools show only this customer's orders. If they give an order number your tools cannot find, tell them you cannot find it in their account; never reveal anything about orders of other people.`);
-  } else {
-    lines.push('The customer is not logged in, so you have no access to any orders. If they ask about an order, ask them to log in to their Lacehouse account (Account, top right) and write again in this chat, so you can look it up. You can still help with general questions that need no order data, but do not make up store policies.');
-  }
-  return lines.join('\n');
 }
 
 /** The ticket's conversation as model messages: customer → user; agent and staff → assistant.
@@ -80,7 +100,7 @@ export async function runAgentTurn(ticketId: number): Promise<TurnResult> {
     { id: number; author: string; body: string } | undefined;
   const model = getSetting('agent_model');
   const skipped = (reason: string): TurnResult =>
-    ({ turnId: 0, ticketId, status: 'skipped', reason, steps: 0, reply: null, toolCalls: [], traceUrl: null, traceError: null });
+    ({ turnId: 0, ticketId, status: 'skipped', reason, steps: 0, reply: null, toolCalls: [], traceUrl: null, traceError: null, usage: NO_USAGE });
   if (ticket.handled_by !== 'agent') return skipped('handled_by_staff');
   if (ticket.status === 'closed') return skipped('ticket_closed');
   if (!last || last.author !== 'customer') return skipped('nothing_to_answer'); // e.g. an earlier turn already answered both messages
@@ -94,11 +114,14 @@ export async function runAgentTurn(ticketId: number): Promise<TurnResult> {
   const trace = new Trace('support agent turn', { customer_message: last.body },
     [ticket.number, who], { ticket: ticket.number, ticket_id: ticketId, customer_id: customer?.id ?? null, customer: who, model, turn_id: turnId });
 
-  const system = systemPrompt(customer);
+  const system = systemBlocks(customer);
   const messages: Message[] = conversation(ticketId);
   const added: Message[] = []; // what this turn adds to the conversation, saved for later turns
   const append = (m: Message) => { messages.push(m); added.push(m); };
   const toolCalls: ToolCallRecord[] = [];
+  const prices: Prices = currentPrices();
+  const calls: (CallUsage & { step: number })[] = []; // tokens and cost of every model call, in order
+  let usage: CallUsage = NO_USAGE;
   let steps = 0;
   let reply: string | null = null;
   let reason: string | null = null;
@@ -116,14 +139,21 @@ export async function runAgentTurn(ticketId: number): Promise<TurnResult> {
         trace.child(`model call ${steps}`, 'llm', { input: { system, messages: messages.slice() }, output: null, startMs: t0, endMs: Date.now(), metadata: { model }, error: (e as Error).message });
         throw e;
       }
+      const u = callUsage(res.usage, prices);
+      calls.push({ step: steps, ...u });
+      usage = addUsage(usage, u);
       trace.child(`model call ${steps}`, 'llm', {
         // Copies of what was sent: the trace is serialized at the end of the turn, and `messages` keeps growing.
         input: steps === 1 ? { system, messages: messages.slice(), tools: tools.map((t) => t.name) } : { messages: messages.slice(-2) },
         output: res.content, startMs: t0, endMs: Date.now(),
-        metadata: { model: res.model, stop_reason: res.stop_reason, step: steps },
-        metrics: { prompt_tokens: res.usage.input_tokens + (res.usage.cache_read_input_tokens ?? 0) + (res.usage.cache_creation_input_tokens ?? 0),
-          completion_tokens: res.usage.output_tokens,
-          tokens: res.usage.input_tokens + (res.usage.cache_read_input_tokens ?? 0) + (res.usage.cache_creation_input_tokens ?? 0) + res.usage.output_tokens },
+        metadata: { model: res.model, stop_reason: res.stop_reason, step: steps, cost_usd: u.cost_usd },
+        metrics: {
+          prompt_tokens: u.input_tokens + u.cache_write_tokens + u.cache_read_tokens,
+          prompt_cached_tokens: u.cache_read_tokens,
+          prompt_cache_creation_tokens: u.cache_write_tokens,
+          completion_tokens: u.output_tokens,
+          tokens: u.input_tokens + u.cache_write_tokens + u.cache_read_tokens + u.output_tokens,
+        },
       });
       // Keep the full assistant content (thinking and tool_use blocks included) for the next call of this turn.
       append({ role: 'assistant', content: res.content });
@@ -163,13 +193,16 @@ export async function runAgentTurn(ticketId: number): Promise<TurnResult> {
   }
   const status = reply ? 'replied' : 'handoff';
   const traced = await trace.finish(reply ? { reply } : { handoff: reason, customer_sees: HANDOFF_MESSAGE, error },
-    { status, reason, steps, tool_calls: toolCalls.length });
+    { status, reason, steps, tool_calls: toolCalls.length, cost_usd: usage.cost_usd, input_tokens: usage.input_tokens,
+      cache_write_tokens: usage.cache_write_tokens, cache_read_tokens: usage.cache_read_tokens, output_tokens: usage.output_tokens });
   db.prepare(`UPDATE agent_turns SET status = ?, reason = ?, steps = ?, tool_calls = ?, reply_message_id = ?, error = ?, trace_id = ?,
-    trace_url = ?, trace_error = ?, transcript = ?, finished_at = ? WHERE id = ?`).run(status, reason, steps, JSON.stringify(toolCalls), replyMessageId,
-    error, trace.rootId, traced.url, traced.error, JSON.stringify(added), new Date().toISOString(), turnId);
-  console.log(`[agent] ${ticket.number} turn ${turnId}: ${status}${reason ? ` (${reason})` : ''}, ${steps} step(s), ${toolCalls.length} tool call(s)` +
+    trace_url = ?, trace_error = ?, transcript = ?, input_tokens = ?, cache_write_tokens = ?, cache_read_tokens = ?, output_tokens = ?, cost_usd = ?,
+    calls = ?, finished_at = ? WHERE id = ?`).run(status, reason, steps, JSON.stringify(toolCalls), replyMessageId,
+    error, trace.rootId, traced.url, traced.error, JSON.stringify(added), usage.input_tokens, usage.cache_write_tokens, usage.cache_read_tokens,
+    usage.output_tokens, usage.cost_usd, JSON.stringify({ prices, calls }), new Date().toISOString(), turnId);
+  console.log(`[agent] ${ticket.number} turn ${turnId}: ${status}${reason ? ` (${reason})` : ''}, ${steps} step(s), ${toolCalls.length} tool call(s), $${usage.cost_usd.toFixed(4)}` +
     `${error ? ` — ${error}` : ''}${traced.error ? ` — trace not logged: ${traced.error}` : ''}`);
-  return { turnId, ticketId, status, reason, steps, reply, toolCalls, traceUrl: traced.url, traceError: traced.error };
+  return { turnId, ticketId, status, reason, steps, reply, toolCalls, traceUrl: traced.url, traceError: traced.error, usage };
 }
 
 // --- Queue: one turn at a time per ticket ----------------------------------------------------------
@@ -187,7 +220,14 @@ export function enqueueAgentTurn(ticketId: number): Promise<TurnResult> {
 
 export function agentTurns(ticketId: number) {
   return (db.prepare('SELECT * FROM agent_turns WHERE ticket_id = ? ORDER BY id').all(ticketId) as Record<string, unknown>[])
-    .map((t) => ({ ...t, tool_calls: JSON.parse(String(t.tool_calls)) as ToolCallRecord[] }));
+    .map((t) => ({ ...t, tool_calls: JSON.parse(String(t.tool_calls)) as ToolCallRecord[], calls: JSON.parse(String(t.calls)) }));
+}
+
+/** Tokens and cost of a ticket's whole conversation: the sum of its agent turns. */
+export function conversationUsage(ticketId: number): CallUsage & { turns: number } {
+  return db.prepare(`SELECT COUNT(*) AS turns, COALESCE(SUM(input_tokens), 0) AS input_tokens, COALESCE(SUM(cache_write_tokens), 0) AS cache_write_tokens,
+    COALESCE(SUM(cache_read_tokens), 0) AS cache_read_tokens, COALESCE(SUM(output_tokens), 0) AS output_tokens, COALESCE(SUM(cost_usd), 0) AS cost_usd
+    FROM agent_turns WHERE ticket_id = ?`).get(ticketId) as CallUsage & { turns: number };
 }
 
 export type { ContentBlock };

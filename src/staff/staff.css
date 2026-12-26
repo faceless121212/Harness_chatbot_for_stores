@@ -280,3 +280,7 @@
   .staff .table.keys td.actions .key-form { min-width: 0; }
   .staff .table.keys input { width: 100%; max-width: 420px; }
 }
+
+.staff .ticket-head { flex-wrap: wrap; }
+.staff .ticket-head > div:first-child { flex: 1 1 220px; min-width: 0; }
+.staff .agent-cost { flex-basis: 100%; order: 10; padding: 6px 10px; border-radius: 6px; background: #f4f4f2; }

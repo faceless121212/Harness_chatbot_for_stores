@@ -20,7 +20,7 @@ export const TOOL_DEFINITIONS: ToolDefinition[] = [
       'Returns an error if the order does not exist or belongs to someone else.',
     input_schema: {
       type: 'object',
-      properties: { order_number: { type: 'string', description: 'Order number, for example LH-100042.' } },
+      properties: { order_number: { type: 'string', description: 'Order number as the customer gives it: LH- followed by digits.' } },
       required: ['order_number'],
       additionalProperties: false,
     },
@@ -93,7 +93,7 @@ export function runTool(customerId: number, name: string, input: Record<string, 
     }
     if (name === 'get_order') {
       const ref = String(input.order_number ?? '').trim().toUpperCase();
-      if (!/^LH-\d+$/.test(ref)) return { ok: false, result: { error: 'Order numbers look like LH-100042.' } };
+      if (!/^LH-\d+$/.test(ref)) return { ok: false, result: { error: 'An order number is LH- followed by digits.' } };
       const o = store.orderFor(actor, ref); // throws NOT_FOUND unless the order belongs to this customer
       return { ok: true, result: orderDetails(store.orderView(o.id)) };
     }

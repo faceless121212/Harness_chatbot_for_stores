@@ -89,7 +89,27 @@ describe('support agent loop', () => {
     const r = await runAgentTurn(t.id);
     assert.equal(r.status, 'replied');
     assert.equal(requests[0].body.tools, undefined);
-    assert.match(requests[0].body.system, /not logged in/);
+    assert.match(requests[0].body.system.map((b: { text: string }) => b.text).join('\n'), /not logged in/);
+  });
+
+  test('every request starts with the same cached part: tools, then the fixed instructions', async () => {
+    const a = customer(); const b = customer();
+    script = [() => text('Hello!')];
+    await runAgentTurn(chat(a, 'Hi').id);
+    await runAgentTurn(chat(b, 'Hello there').id);
+    const guest = store.sendChatMessage({ guestToken: 'guest-token-cache', email: 'guest-cache@lacehouse.test' }, 'Hi');
+    await runAgentTurn(guest.id);
+    const [r1, r2, r3] = requests.map((r) => r.body);
+    // Same tools and same first system block, byte for byte, for different customers and for a guest.
+    assert.deepEqual(r1.tools, r2.tools);
+    assert.deepEqual(r1.system[0], r2.system[0]);
+    assert.deepEqual(r1.system[0], r3.system[0]);
+    assert.deepEqual(r1.system[0].cache_control, { type: 'ephemeral' });
+    // What differs per ticket comes after the marker: the second block, then the conversation.
+    assert.notEqual(r1.system[1].text, r3.system[1].text); // logged in vs guest
+    assert.equal(r1.system[1].cache_control, undefined);
+    // The growing conversation is cached automatically (top-level marker).
+    assert.deepEqual(r1.cache_control, { type: 'ephemeral' });
   });
 
   test("tools never return another customer's order", async () => {
@@ -149,6 +169,35 @@ describe('support agent loop', () => {
     const msgs = requests[0].body.messages;
     assert.deepEqual(msgs.at(-2), { role: 'assistant', content: HANDOFF_MESSAGE });
     assert.equal(msgs.at(-3).content[0].type, 'tool_result'); // the 8th step's results, then the notice
+  });
+
+  test('counts input, cache and output tokens of every call and prices them with the Settings prices', async () => {
+    const { conversationUsage } = await import('../server/agent/agent.ts');
+    const { setSetting } = await import('../server/settings.ts');
+    const usage = { input_tokens: 100, cache_creation_input_tokens: 1000, cache_read_input_tokens: 2000, output_tokens: 50 };
+    const c = customer();
+    const o = order({ kind: 'customer', customerId: c.id }, [{ slug: 'northpace-tempo-3' }]);
+    const t = chat(c, `Where is ${o.number}?`);
+    script = [() => ({ ...toolUse('get_order', { order_number: o.number }, 'toolu_cost'), usage }), () => ({ ...text('On its way.'), usage })];
+    const prices = { price_input_usd_per_mtok: '2.00', price_cache_write_usd_per_mtok: '2.50', price_cache_read_usd_per_mtok: '0.10', price_output_usd_per_mtok: '10.00' };
+    for (const [k, v] of Object.entries(prices)) setSetting(k, v);
+    const r = await runAgentTurn(t.id);
+    const perCall = (100 * 2 + 1000 * 2.5 + 2000 * 0.1 + 50 * 10) / 1e6;
+    assert.equal(r.usage.cache_read_tokens, 4000);
+    assert.ok(Math.abs(r.usage.cost_usd - 2 * perCall) < 1e-12);
+    const row = db.prepare('SELECT cost_usd, input_tokens, cache_write_tokens, cache_read_tokens, output_tokens, calls FROM agent_turns WHERE id = ?').get(r.turnId) as Record<string, any>;
+    assert.deepEqual([row.input_tokens, row.cache_write_tokens, row.cache_read_tokens, row.output_tokens], [200, 2000, 4000, 100]);
+    assert.equal(JSON.parse(row.calls).calls.length, 2);
+    // A later turn uses the price in force when it runs; the conversation total adds both turns.
+    setSetting('price_output_usd_per_mtok', '20.00');
+    chat(c, 'Thanks!');
+    script = [() => ({ ...text('You are welcome.'), usage })];
+    const r2 = await runAgentTurn(t.id);
+    assert.ok(Math.abs(r2.usage.cost_usd - (perCall + 50 * 10 / 1e6)) < 1e-12);
+    const total = conversationUsage(t.id);
+    assert.equal(total.turns, 2);
+    assert.ok(Math.abs(total.cost_usd - (r.usage.cost_usd + r2.usage.cost_usd)) < 1e-12);
+    setSetting('price_output_usd_per_mtok', '10.00');
   });
 
   test('records every turn with its steps and tool calls', async () => {

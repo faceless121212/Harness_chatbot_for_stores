@@ -22,6 +22,32 @@ export const SETTINGS = {
     default: '',
     validate: (v: string) => (v === '' || /^[0-9a-f-]{36}$/i.test(v) ? null : 'Enter a project ID (a UUID) or leave it empty.'),
   },
+  // Prices of the agent model, used to turn each call's token counts into dollars. Defaults: Claude Sonnet 5.5 list prices
+  // (cache writes at the 5-minute rate). A turn keeps the cost computed when it ran; changing a price affects later turns.
+  price_input_usd_per_mtok: {
+    label: 'Price: input',
+    help: 'US dollars per million input tokens that are not cached.',
+    default: '2.00',
+    validate: (v: string) => (/^\d{1,4}(\.\d{1,4})?$/.test(v) ? null : 'Enter a price in US dollars per million tokens, such as 2.00.'),
+  },
+  price_cache_write_usd_per_mtok: {
+    label: 'Price: cache write',
+    help: 'US dollars per million input tokens written to the prompt cache.',
+    default: '2.50',
+    validate: (v: string) => (/^\d{1,4}(\.\d{1,4})?$/.test(v) ? null : 'Enter a price in US dollars per million tokens, such as 2.50.'),
+  },
+  price_cache_read_usd_per_mtok: {
+    label: 'Price: cache read',
+    help: 'US dollars per million input tokens read from the prompt cache.',
+    default: '0.10',
+    validate: (v: string) => (/^\d{1,4}(\.\d{1,4})?$/.test(v) ? null : 'Enter a price in US dollars per million tokens, such as 0.10.'),
+  },
+  price_output_usd_per_mtok: {
+    label: 'Price: output',
+    help: 'US dollars per million output tokens (thinking included).',
+    default: '10.00',
+    validate: (v: string) => (/^\d{1,4}(\.\d{1,4})?$/.test(v) ? null : 'Enter a price in US dollars per million tokens, such as 10.00.'),
+  },
 } as const;
 
 export type SettingName = keyof typeof SETTINGS;

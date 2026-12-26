@@ -13,7 +13,8 @@ export type ContentBlock = TextBlock | ToolUseBlock | { type: string; [k: string
 export type Message = { role: 'user' | 'assistant'; content: string | (ContentBlock | ToolResultBlock)[] };
 export type ToolDefinition = { name: string; description: string; input_schema: Record<string, unknown>; strict?: boolean };
 
-export type ModelRequest = { model: string; system: string; messages: Message[]; tools: ToolDefinition[]; max_tokens: number };
+export type SystemBlock = { type: 'text'; text: string; cache_control?: { type: 'ephemeral' } };
+export type ModelRequest = { model: string; system: SystemBlock[]; messages: Message[]; tools: ToolDefinition[]; max_tokens: number };
 export type ModelResponse = {
   id: string;
   model: string;
@@ -38,6 +39,9 @@ export async function callModel(req: ModelRequest): Promise<ModelResponse> {
     messages: req.messages,
     // Chat replies: keep thinking adaptive and effort low (short, quick answers).
     output_config: { effort: 'low' },
+    // Automatic caching of the growing conversation. The fixed start (tools + instructions) has its own
+    // explicit marker on the last instructions block, so it is read from cache by every ticket.
+    cache_control: { type: 'ephemeral' },
   };
   if (req.tools.length) body.tools = req.tools; // guests get no tools at all
 

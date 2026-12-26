@@ -102,7 +102,7 @@ staffRouter.delete('/settings/keys/:name', requireStaff, (req, res) => {
 // Every action goes through store.ts, so staff are bound by the same rules as customers.
 
 import * as store from '../store.ts';
-import { agentTurns, enqueueAgentTurn } from '../agent/agent.ts';
+import { agentTurns, conversationUsage, enqueueAgentTurn } from '../agent/agent.ts';
 
 const staffActor = (res: import('express').Response): store.Actor => ({ kind: 'staff', staffId: (res.locals.staff as StaffUser).id });
 const staffId = (res: import('express').Response) => (res.locals.staff as StaffUser).id;
@@ -152,7 +152,8 @@ staffRouter.post('/returns/:id/refund', requireStaff, (req, res) => res.json(sto
 
 staffRouter.get('/tickets', requireStaff, (req, res) => {
   const status = String(req.query.status ?? '');
-  const rows = db.prepare(`SELECT t.id, t.number, t.status, t.type, t.late, t.due_at, t.created_at, t.updated_at,
+  const rows = db.prepare(`SELECT t.id, t.number, t.status, t.type, t.late, t.due_at, t.created_at, t.updated_at, t.handled_by,
+      (SELECT COALESCE(SUM(cost_usd), 0) FROM agent_turns a WHERE a.ticket_id = t.id) AS agent_cost_usd,
       COALESCE(c.email, t.guest_email) AS email, c.name AS customer_name, o.number AS order_number,
       (SELECT body FROM messages m WHERE m.ticket_id = t.id ORDER BY m.id DESC LIMIT 1) AS last_message,
       (SELECT author FROM messages m WHERE m.ticket_id = t.id ORDER BY m.id DESC LIMIT 1) AS last_author
@@ -168,7 +169,7 @@ staffRouter.get('/tickets/:id', requireStaff, (req, res) => {
   // The customer's orders next to the conversation: account orders plus guest orders with the same email.
   const orderIds = db.prepare('SELECT id FROM orders WHERE customer_id = ? OR email = ? ORDER BY id DESC')
     .all(t.customer_id ?? -1, email ?? '') as { id: number }[];
-  res.json({ ticket: t, customer, email, orders: orderIds.map((o) => store.orderView(o.id)), agentTurns: agentTurns(t.id) });
+  res.json({ ticket: t, customer, email, orders: orderIds.map((o) => store.orderView(o.id)), agentTurns: agentTurns(t.id), agentUsage: conversationUsage(t.id) });
 });
 /** Staff take the conversation over (the agent stops answering) or hand it back to the agent. */
 staffRouter.post('/tickets/:id/handler', requireStaff, (req, res) => {

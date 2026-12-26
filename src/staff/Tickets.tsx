@@ -10,7 +10,7 @@ import { DueLabel, Empty, FlashMessage, GuestBadge, LateBadge, OrderStatus, Refu
 type TicketListRow = {
   id: number; number: string; status: 'open' | 'pending' | 'closed'; type: string; late: number; due_at: string | null;
   created_at: string; updated_at: string; email: string | null; customer_name: string | null; order_number: string | null;
-  last_message: string | null; last_author: 'customer' | 'staff' | 'agent' | null; handled_by: 'agent' | 'staff';
+  last_message: string | null; last_author: 'customer' | 'staff' | 'agent' | null; handled_by: 'agent' | 'staff'; agent_cost_usd: number;
 };
 
 type Message = { id: number; author: 'customer' | 'staff' | 'agent'; body: string; attachments: string[]; created_at: string };
@@ -24,8 +24,20 @@ type ToolCall = { name: string; input: Record<string, unknown>; ok: boolean; res
 type AgentTurn = {
   id: number; status: 'running' | 'replied' | 'handoff'; reason: string | null; steps: number; model: string; tools_offered: number;
   tool_calls: ToolCall[]; error: string | null; trace_url: string | null; trace_error: string | null; started_at: string; finished_at: string | null;
+} & Usage;
+type Usage = { input_tokens: number; cache_write_tokens: number; cache_read_tokens: number; output_tokens: number; cost_usd: number };
+type TicketDetail = {
+  ticket: Ticket; customer: { id: number; email: string; name: string } | null; email: string | null; orders: Order[];
+  agentTurns: AgentTurn[]; agentUsage: Usage & { turns: number };
 };
-type TicketDetail = { ticket: Ticket; customer: { id: number; email: string; name: string } | null; email: string | null; orders: Order[]; agentTurns: AgentTurn[] };
+
+/** Agent costs are fractions of a cent per call: show four decimals. */
+const usd = (n: number) => '$' + n.toFixed(4);
+const tokens = (n: number) => n.toLocaleString('en-US');
+const cachedPct = (u: Usage) => {
+  const all = u.input_tokens + u.cache_write_tokens + u.cache_read_tokens;
+  return all ? Math.round((u.cache_read_tokens / all) * 100) + '%' : '–';
+};
 
 const HANDOFF_REASON: Record<string, string> = {
   step_limit: 'hit the 8-step limit', no_reply: 'ended without a reply', max_tokens: 'reply too long', refusal: 'model declined', error: 'error',
@@ -99,6 +111,7 @@ export default function Tickets() {
               <div className="ticket-row-meta small muted">
                 {t.handled_by === 'staff' && t.status !== 'closed' && <span className="badge tone-warn">Needs staff</span>}
                 {t.order_number && <span>Order {t.order_number}</span>}
+                {t.agent_cost_usd > 0 && <span title="Model cost of the agent's replies in this conversation">Agent {usd(t.agent_cost_usd)}</span>}
                 {isClaim(t.type) && <DueLabel dueAt={t.due_at} closed={t.status === 'closed'} nowMs={nowMs} />}
               </div>
             </Link>
@@ -192,6 +205,14 @@ function TicketView({ id, onChanged, nowMs }: { id: number; onChanged: () => voi
               <option value="closed">Closed</option>
             </select>
           </label>
+          {data.agentUsage.turns > 0 && (
+            <div className="small agent-cost" title="Sum of every model call the agent made in this conversation, at the prices in Settings">
+              Conversation cost <strong>{usd(data.agentUsage.cost_usd)}</strong>
+              <span className="muted"> · {data.agentUsage.turns} agent turn{data.agentUsage.turns === 1 ? '' : 's'} · input {tokens(data.agentUsage.input_tokens)}
+                {' '}· cache write {tokens(data.agentUsage.cache_write_tokens)} · cache read {tokens(data.agentUsage.cache_read_tokens)}
+                {' '}({cachedPct(data.agentUsage)} of input) · output {tokens(data.agentUsage.output_tokens)}</span>
+            </div>
+          )}
         </header>
 
         {isClaim(t.type) && (
@@ -264,6 +285,11 @@ function TicketView({ id, onChanged, nowMs }: { id: number; onChanged: () => voi
                     </span>
                     <span className="muted small">{a.steps} step{a.steps === 1 ? '' : 's'} · {a.model}{a.tools_offered ? '' : ' · no tools (guest)'}</span>
                   </div>
+                  {a.status !== 'running' && (
+                    <div className="small muted">
+                      {usd(a.cost_usd)} · in {tokens(a.input_tokens)} · cache write {tokens(a.cache_write_tokens)} · cache read {tokens(a.cache_read_tokens)} · out {tokens(a.output_tokens)}
+                    </div>
+                  )}
                   {a.tool_calls.length > 0 && (
                     <div className="small mono muted">
                       {a.tool_calls.map((c, i) => <div key={i}>{c.ok ? '✓' : '✗'} {c.name}({Object.values(c.input).join(', ')})</div>)}

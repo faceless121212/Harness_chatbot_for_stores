@@ -297,6 +297,15 @@ const migrations: string[] = [
   `
   ALTER TABLE agent_turns ADD COLUMN transcript TEXT;
   `,
+  `
+  -- v5: tokens and cost of each turn (totals, plus every model call with the prices used).
+  ALTER TABLE agent_turns ADD COLUMN input_tokens INTEGER NOT NULL DEFAULT 0;
+  ALTER TABLE agent_turns ADD COLUMN cache_write_tokens INTEGER NOT NULL DEFAULT 0;
+  ALTER TABLE agent_turns ADD COLUMN cache_read_tokens INTEGER NOT NULL DEFAULT 0;
+  ALTER TABLE agent_turns ADD COLUMN output_tokens INTEGER NOT NULL DEFAULT 0;
+  ALTER TABLE agent_turns ADD COLUMN cost_usd REAL NOT NULL DEFAULT 0;
+  ALTER TABLE agent_turns ADD COLUMN calls TEXT NOT NULL DEFAULT '[]';
+  `,
 ];
 
 const current = (db.prepare('PRAGMA user_version').get() as { user_version: number }).user_version;
